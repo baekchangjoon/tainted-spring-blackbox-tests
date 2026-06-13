@@ -1,0 +1,52 @@
+plugins {
+    id 'java'
+}
+
+group = 'com.tainted'
+version = '0.1.0'
+
+// out-of-process 블랙박스 하니스 — 어떤 서비스 레포에도 의존하지 않는 독립 프로젝트.
+// 이미 떠 있는 BFF(:8080)를 외부에서 REST로만 두드린다.
+java {
+    toolchain {
+        languageVersion = JavaLanguageVersion.of(21)
+    }
+}
+
+repositories {
+    mavenCentral()
+}
+
+dependencies {
+    testImplementation platform('org.junit:junit-bom:5.11.4')
+    testImplementation 'org.junit.jupiter:junit-jupiter'
+    testImplementation 'org.junit.jupiter:junit-jupiter-params'
+    testImplementation 'io.rest-assured:rest-assured:5.5.0'
+    testImplementation 'org.awaitility:awaitility:4.2.2'
+    testImplementation 'org.assertj:assertj-core:3.26.3'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+}
+
+test {
+    useJUnitPlatform {
+        // 기본은 BlackBox 태그만 실행. -PincludeTags=Foo,Bar 로 오버라이드 가능.
+        if (project.hasProperty('includeTags')) {
+            includeTags(project.property('includeTags').toString().split(',') as String[])
+        } else {
+            includeTags 'BlackBox'
+        }
+    }
+
+    // 대상 BFF 베이스 URL 주입 우선순위: -PbaseUri > 환경변수 BLACKBOX_BASE_URI > 기본값
+    systemProperty 'blackbox.baseUri',
+            findProperty('baseUri') ?: System.getenv().getOrDefault('BLACKBOX_BASE_URI', 'http://localhost:8080')
+
+    // 외부 서비스 상태에 의존하므로 결과를 항상 다시 평가 (캐시된 UP-TO-DATE 방지)
+    outputs.upToDateWhen { false }
+
+    testLogging {
+        events 'passed', 'skipped', 'failed'
+        exceptionFormat = 'full'
+        showStandardStreams = false
+    }
+}
