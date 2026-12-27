@@ -331,6 +331,9 @@ def main():
         new = [entry for entry in chosen if "parts" in entry]
         finished = list(pool.map(lambda entry: is_finished(args.owner, entry, token), new))
         new = [entry for entry, done in zip(new, finished) if done]
+        if new:
+            # 여럿이 동시에 npx를 부르면 Allure가 다 깔리기 전에 실행된다. 먼저 한 번 불러 깔아 둔다.
+            subprocess.run([*ALLURE, "--version"], stdout=subprocess.DEVNULL)
         built = [result for result in pool.map(lambda entry: try_build(args.owner, entry, token), new) if result]
         print(f"사이트에 있던 리포트 {len(published)}개, 새 리포트 {len(built)}개", file=sys.stderr)
         for manifest, page, script in built:
