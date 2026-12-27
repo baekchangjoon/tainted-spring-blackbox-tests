@@ -44,6 +44,7 @@ def main():
     parser = argparse.ArgumentParser()
     for name in ("service", "junit", "coverage", "quarantine"):
         parser.add_argument(f"--{name}", required=True)
+    parser.add_argument("--report-url", default="")
     args = parser.parse_args()
     totals = count_tests(args.junit)
     failed = totals["failures"] + totals["errors"]
@@ -51,9 +52,11 @@ def main():
     branch, branch_count = coverage(args.coverage, "BRANCH")
     result = dict(service=args.service, total=totals["tests"], passed=totals["tests"] - failed - totals["skipped"], failed=failed,
                   skipped=totals["skipped"], quarantined=count_quarantined(args.quarantine),
-                  line=line, line_count=line_count, branch=branch, branch_count=branch_count)
+                  line=line, line_count=line_count, branch=branch, branch_count=branch_count, report=args.report_url or None)
     shown = dict(result, line=cell(line, line_count), branch=cell(branch, branch_count))
     print(f"## API test: {args.service}\n")
+    if args.report_url:
+        print(f"**[테스트별 리포트 열기]({args.report_url})**: 테스트마다 요청과 응답을 볼 수 있습니다. GitHub 로그인이 필요합니다.\n")
     print("| 통과 | 실패 | 건너뜀 | 격리(실행 안 함) | Line coverage | Branch coverage |")
     print("|---:|---:|---:|---:|---:|---:|")
     print("| {passed}/{total} | {failed} | {skipped} | {quarantined} | {line} | {branch} |".format(**shown))

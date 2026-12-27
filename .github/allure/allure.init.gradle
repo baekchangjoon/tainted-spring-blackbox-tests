@@ -1,0 +1,31 @@
+// graph-rag 하니스를 고치지 않고 :e2e 테스트에 Allure를 붙인다. ALLURE_KIT은 이 파일이 있는 폴더.
+def kit = System.getenv('ALLURE_KIT')
+def allureVersion = '2.35.6'
+
+// Maven Central이 429를 줄 때가 있어 같은 파일이 있는 Google 미러를 먼저 본다.
+def mirror = 'https://maven-central.storage-download.googleapis.com/maven2'
+beforeSettings { settings ->
+  settings.pluginManagement { repositories { maven { url = uri(mirror) }; gradlePluginPortal() } }
+}
+settingsEvaluated { settings ->
+  def repositories = settings.dependencyResolutionManagement.repositories
+  def first = repositories.maven { url = uri(mirror) }
+  repositories.remove(first)
+  repositories.addFirst(first)
+}
+
+gradle.projectsLoaded {
+  gradle.rootProject.project(':e2e').afterEvaluate { e2e ->
+    e2e.dependencies {
+      testImplementation "io.qameta.allure:allure-junit-platform:$allureVersion"
+      testImplementation "io.qameta.allure:allure-rest-assured:$allureVersion"
+      testImplementation 'org.junit.platform:junit-platform-launcher'
+    }
+    e2e.sourceSets.test.java.srcDir(kit)
+    e2e.sourceSets.test.resources.srcDir(kit)
+    e2e.tasks.named('processTestResources') { exclude '*.java', '*.gradle' }
+    e2e.tasks.named('test') {
+      systemProperty 'allure.results.directory', e2e.layout.buildDirectory.dir('allure-results').get().asFile.path
+    }
+  }
+}

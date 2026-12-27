@@ -134,6 +134,7 @@ jobs:
         working-directory: graph-rag
         env:
           GRADLE_OPTS: -Dorg.gradle.java.home=${{ env.JAVA_HOME }}
+          ALLURE_KIT: ${{ github.workspace }}/blackbox-tests/.github/allure
         run: |
           BB="$GITHUB_WORKSPACE/$SUT/graphrag-blackbox"
           mkdir -p e2e/build/generated-tests
@@ -141,7 +142,7 @@ jobs:
           for f in "$BB/junit-platform.properties" "$BB/generated-tests/junit-platform.properties"; do
             if [ -f "$f" ]; then cp "$f" e2e/src/test/resources/; fi
           done
-          ./gradlew :e2e:test --rerun
+          ./gradlew -I "$ALLURE_KIT/allure.init.gradle" :e2e:test --rerun
 
       - name: Collect line and branch coverage
         if: ${{ !cancelled() && steps.start.outcome == 'success' }}
@@ -157,14 +158,43 @@ jobs:
             --sourcefiles "$SUT/src/main/java" \
             --html report/coverage --csv report/coverage.csv
 
+      # 테스트마다 요청과 응답을 펼쳐 볼 수 있는 HTML 파일 하나. 압축하지 않고 올려서 링크를 누르면 바로 열린다.
+      - name: Build Allure report
+        if: ${{ !cancelled() }}
+        env:
+          ALLURE_NO_ANALYTICS: "true"   # 리포트에 Google Analytics를 넣지 않는다
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          RESULTS=graph-rag/e2e/build/allure-results
+          if ! ls "$RESULTS"/*-result.json > /dev/null 2>&1; then echo "::warning::테스트 결과가 없어 리포트를 만들지 않습니다"; exit 0; fi
+          printf 'service=%s\ncommit=%s\n' "$SERVICE" "${GITHUB_SHA::7}" > "$RESULTS/environment.properties"
+          printf '{"name":"GitHub Actions","type":"github","buildName":"%s #%s","buildUrl":"%s"}' \
+            "$GITHUB_REPOSITORY" "$GITHUB_RUN_NUMBER" "$RUN_URL" > "$RESULTS/executor.json"
+          npx --yes allure-commandline@2.46.2 generate --single-file --clean --report-language kr \
+            --name "$SERVICE API test" -o report/allure "$RESULTS"
+          mv report/allure/index.html "report/api-test-$SERVICE.html"
+
+      - name: Upload Allure report
+        id: allure
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          path: report/api-test-${{ inputs.service }}.html
+          archive: false
+          if-no-files-found: ignore
+          retention-days: 90
+
       - name: Write run summary
         if: ${{ !cancelled() }}
+        env:
+          REPORT_URL: ${{ steps.allure.outputs.artifact-url }}
         run: |
           python3 blackbox-tests/.github/scripts/api_summary.py \
             --service "$SERVICE" \
             --junit graph-rag/e2e/build/test-results/test \
             --coverage report/coverage.csv \
-            --quarantine "$SUT/graphrag-blackbox/quarantine/io" >> "$GITHUB_STEP_SUMMARY"
+            --quarantine "$SUT/graphrag-blackbox/quarantine/io" \
+            --report-url "$REPORT_URL" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Publish test results as a check
         if: ${{ !cancelled() }}
@@ -173,6 +203,7 @@ jobs:
           report_paths: graph-rag/e2e/build/test-results/test/TEST-*.xml
           check_name: API test report
           include_passed: true
+          detailed_summary: true
           require_tests: true
           fail_on_failure: true
 
