@@ -165,7 +165,7 @@ def write_results(parts, target):
     - 한 아티팩트 안에서 이름이 같은 테스트는 번호를 붙여 따로 센다.
     - 여러 환경(JDK, Python 버전 등)에서 돈 같은 테스트는 한 번만 센다. 하나라도 실패하면 실패로 남기고 어느 환경인지 적는다.
     """
-    roots, trx_files, kept = [], [], {}
+    roots, trx_files, kept, failed_in = [], [], {}, collections.defaultdict(list)
     for label, body, file_pattern in parts:
         seen = collections.Counter()
         with zipfile.ZipFile(io.BytesIO(body)) as archive:
@@ -195,15 +195,19 @@ def write_results(parts, target):
                         key = (*key, seen[key])
                         if key[2] > 1:
                             case.set("name", f"{key[1]} ({key[2]})")
+                        if status(case) == 2:
+                            failed_in[key].append(re.sub(r"^junit-(unit|api|e2e)-", "", label))
                         if key in kept:
                             other_suite, other = kept[key]
                             if status(case) <= status(other):
                                 suite.remove(case)
                                 continue
                             other_suite.remove(other)
-                            if status(case) == 2:
-                                case.set("name", f"{case.get('name')} [{label}]")
                         kept[key] = suite, case
+    if len(parts) > 1:
+        for key, labels in failed_in.items():
+            case = kept[key][1]
+            case.set("name", f"{case.get('name')} [{', '.join(labels)}]")
     for number, root in enumerate(roots):
         ElementTree.ElementTree(root).write(target / f"TEST-{number:05}.xml", encoding="utf-8", xml_declaration=True)
     for number, content in enumerate(trx_files):
