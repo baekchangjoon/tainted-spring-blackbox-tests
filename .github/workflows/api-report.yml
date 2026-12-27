@@ -45,8 +45,8 @@ jobs:
       - name: Check out report script
         uses: actions/checkout@v5
         with:
-          repository: baekchangjoon/tainted-spring-blackbox-tests
-          ref: ci/api-report   # 시험용. main에 넣을 때 이 줄을 지운다
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}   # 이 워크플로와 같은 커밋의 스크립트
           path: blackbox-tests
 
       - uses: actions/setup-java@v5
