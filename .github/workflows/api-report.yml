@@ -161,6 +161,7 @@ jobs:
       # 테스트마다 요청과 응답을 펼쳐 볼 수 있는 HTML 파일 하나. 압축하지 않고 올려서 링크를 누르면 바로 열린다.
       - name: Build Allure report
         if: ${{ !cancelled() }}
+        continue-on-error: true   # 리포트를 못 만들어도 테스트 결과는 그대로 둔다
         env:
           ALLURE_NO_ANALYTICS: "true"   # 리포트에 Google Analytics를 넣지 않는다
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
@@ -177,6 +178,7 @@ jobs:
       - name: Upload Allure report
         id: allure
         if: ${{ !cancelled() }}
+        continue-on-error: true   # 리포트를 못 만들어도 테스트 결과는 그대로 둔다
         uses: actions/upload-artifact@v7
         with:
           path: report/api-test-${{ inputs.service }}.html

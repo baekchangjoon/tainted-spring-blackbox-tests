@@ -56,7 +56,7 @@ def main():
     shown = dict(result, line=cell(line, line_count), branch=cell(branch, branch_count))
     print(f"## API test: {args.service}\n")
     if args.report_url:
-        print(f"**[테스트별 리포트 열기]({args.report_url})**: 테스트마다 요청과 응답을 볼 수 있습니다. GitHub 로그인이 필요합니다.\n")
+        print(f"**[테스트별 리포트 열기]({args.report_url})**: API를 부르는 테스트는 요청과 응답까지 볼 수 있습니다. GitHub 로그인이 필요합니다.\n")
     print("| 통과 | 실패 | 건너뜀 | 격리(실행 안 함) | Line coverage | Branch coverage |")
     print("|---:|---:|---:|---:|---:|---:|")
     print("| {passed}/{total} | {failed} | {skipped} | {quarantined} | {line} | {branch} |".format(**shown))
