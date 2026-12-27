@@ -1,0 +1,81 @@
+name: Publish test reports
+
+# 여러 저장소의 main 실행이 남긴 테스트 결과로 Allure 리포트를 만들어 GitHub Pages에 올린다.
+# 저장소 목록은 collect_reports.py의 SOURCES에 있다.
+# PR에서는 모으는 데까지만 하고 올리지 않는다.
+on:
+  schedule:
+    - cron: "23 * * * *"
+  workflow_dispatch: {}
+  push:
+    branches: [main]
+    paths: [.github/workflows/pages-reports.yml, .github/scripts/collect_reports.py]
+  pull_request:
+    branches: [main]
+    paths: [.github/workflows/pages-reports.yml, .github/scripts/collect_reports.py]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages-reports-${{ github.event_name == 'pull_request' && github.ref || 'site' }}
+  cancel-in-progress: false
+
+jobs:
+  collect:
+    name: Collect reports
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+      pages: read
+    outputs:
+      deploy: ${{ steps.pages.outputs.enabled == 'true' && steps.collect.outputs.changed == 'true' && github.event_name != 'pull_request' }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Find the site
+        id: pages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "$(gh api "repos/$GITHUB_REPOSITORY" -q .has_pages)" = true ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+            echo "url=$(gh api "repos/$GITHUB_REPOSITORY/pages" -q .html_url)" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::Pages가 꺼져 있어 올리지 않습니다. Settings > Pages에서 Source를 GitHub Actions로 고르면 다음 실행부터 올라갑니다."
+          fi
+
+      - name: Collect reports
+        id: collect
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          SITE_URL: ${{ steps.pages.outputs.url }}
+        run: |
+          python3 .github/scripts/collect_reports.py --owner "$GITHUB_REPOSITORY_OWNER" --site-url "$SITE_URL" --out site >> "$GITHUB_OUTPUT"
+          if [ -d site ]; then du -sh site; find site -type f | wc -l; fi
+
+      - name: Upload the site
+        if: ${{ steps.pages.outputs.enabled == 'true' && steps.collect.outputs.changed == 'true' && github.event_name != 'pull_request' }}
+        uses: actions/upload-pages-artifact@v4
+        with:
+          path: site
+
+  deploy:
+    name: Deploy
+    needs: collect
+    if: ${{ needs.collect.outputs.deploy == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@v4
