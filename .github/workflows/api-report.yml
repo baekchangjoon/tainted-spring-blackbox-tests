@@ -22,7 +22,6 @@ jobs:
     env:
       SERVICE: ${{ inputs.service }}
       SUT: tainted-spring-${{ inputs.service }}
-      JACOCO: 0.8.13
     steps:
       - name: Check out service
         uses: actions/checkout@v5
@@ -83,12 +82,34 @@ jobs:
             echo "UP_ARGS=$DEPS"
           } >> "$GITHUB_ENV"
 
+      - name: Restore JaCoCo from cache
+        id: jacoco
+        uses: actions/cache@v5
+        with:
+          path: tainted-spring-platform/jacoco/*.jar
+          key: jacoco-0.8.13
+
+      # Maven Central은 러너 IP의 요청이 몰리면 429를 준다. 같은 파일이 있는 Google 미러로 넘어간다.
       - name: Download JaCoCo agent and CLI
+        if: steps.jacoco.outputs.cache-hit != 'true'
         working-directory: tainted-spring-platform/jacoco
         run: |
-          M=https://repo1.maven.org/maven2/org/jacoco
-          curl -fsSL --retry 5 -o jacocoagent.jar "$M/org.jacoco.agent/$JACOCO/org.jacoco.agent-$JACOCO-runtime.jar"
-          curl -fsSL --retry 5 -o jacococli.jar "$M/org.jacoco.cli/$JACOCO/org.jacoco.cli-$JACOCO-nodeps.jar"
+          fetch() {
+            for host in https://repo1.maven.org/maven2 https://maven-central.storage-download.googleapis.com/maven2; do
+              if curl -fsSL --retry 2 -o "$1" "$host/org/jacoco/$2"; then return 0; fi
+            done
+            echo "::error::$1 내려받기 실패"; return 1
+          }
+          fetch jacocoagent.jar org.jacoco.agent/0.8.13/org.jacoco.agent-0.8.13-runtime.jar
+          fetch jacococli.jar org.jacoco.cli/0.8.13/org.jacoco.cli-0.8.13-nodeps.jar
+
+      - name: Verify JaCoCo checksums
+        working-directory: tainted-spring-platform/jacoco
+        run: |
+          sha256sum -c <<'SUMS'
+          47e700ccb0fdb9e27c5241353f8161938f4e53c3561dd35e063c5fe88dc3349b  jacocoagent.jar
+          8f748683833d4dc4d72cea5d6b43f49344687b831e0582c97bcb9b984e3de0a3  jacococli.jar
+          SUMS
 
       - name: Start service with coverage agent
         id: start
