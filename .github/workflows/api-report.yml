@@ -1,0 +1,168 @@
+# 서비스 저장소가 불러 쓰는 워크플로.
+# 서비스 하나를 띄워 graphrag-blackbox/generated-tests를 돌리고, 건수와 커버리지를 그 실행에 남긴다.
+name: API test report
+
+on:
+  workflow_call:
+    inputs:
+      service:
+        description: "서비스 이름 (예: diary)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  checks: write
+
+jobs:
+  api-test:
+    name: API test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      SERVICE: ${{ inputs.service }}
+      SUT: tainted-spring-${{ inputs.service }}
+      JACOCO: 0.8.13
+    steps:
+      - name: Check out service
+        uses: actions/checkout@v5
+        with:
+          path: tainted-spring-${{ inputs.service }}
+
+      - name: Check out platform (compose)
+        uses: actions/checkout@v5
+        with:
+          repository: baekchangjoon/tainted-spring-platform
+          path: tainted-spring-platform
+
+      - name: Check out test harness
+        uses: actions/checkout@v5
+        with:
+          repository: baekchangjoon/graph-rag-test-generator
+          ref: c6654bfa2951b51dc24fdf6f7f5da98e2dbcd2aa
+          path: graph-rag
+
+      - name: Check out report script
+        uses: actions/checkout@v5
+        with:
+          repository: baekchangjoon/tainted-spring-blackbox-tests
+          ref: ci/api-report   # 시험용. main에 넣을 때 이 줄을 지운다
+          path: blackbox-tests
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v5
+
+      - name: Resolve service settings
+        run: |
+          . tainted-spring-platform/.env.example   # compose 기본 계정과 같은 값
+          PG=jdbc:postgresql://localhost:5432 MY=jdbc:mysql://localhost:3306
+          DEPS="" DB_USER="$POSTGRES_USER" DB_PASS="$POSTGRES_PASSWORD"
+          case "$SERVICE" in
+            bff-gateway)  N=0 URL=jdbc:none://dbless DEPS=--no-deps ;;
+            auth-user)    N=1 URL=$MY/authuser DB_USER=root DB_PASS="$MYSQL_ROOT_PASSWORD"
+                          printf '%s\n' AUTH_ADAPTER=real AUTH_LOGIN_PATH=/api/v1/auth/guest \
+                            AUTH_TOKEN_FIELD=accessToken AUTH_USER=guest AUTH_PASS=guest >> "$GITHUB_ENV" ;;
+            diary)        N=2 URL=$PG/diary ;;
+            mindgraph)    N=3 URL=$PG/mindgraph ;;
+            counseling)   N=4 URL=jdbc:none://dbless ;;
+            community)    N=5 URL=$MY/community DB_USER=root DB_PASS="$MYSQL_ROOT_PASSWORD" ;;
+            analytics)    N=6 URL=$PG/analytics ;;
+            notification) N=7 URL=jdbc:none://dbless ;;
+            *) echo "::error::모르는 서비스: $SERVICE"; exit 1 ;;
+          esac
+          {
+            echo "APP_BASE_URI=http://localhost:808$N"
+            echo "JACOCO_PORT=6308$N"
+            echo "JDBC_URL=$URL"
+            echo "JDBC_USER=$DB_USER"
+            echo "JDBC_PASS=$DB_PASS"
+            echo "KAFKA_BOOTSTRAP_SERVERS=localhost:9092"
+            echo "UP_ARGS=$DEPS"
+          } >> "$GITHUB_ENV"
+
+      - name: Download JaCoCo agent and CLI
+        working-directory: tainted-spring-platform/jacoco
+        run: |
+          M=https://repo1.maven.org/maven2/org/jacoco
+          curl -fsSL --retry 5 -o jacocoagent.jar "$M/org.jacoco.agent/$JACOCO/org.jacoco.agent-$JACOCO-runtime.jar"
+          curl -fsSL --retry 5 -o jacococli.jar "$M/org.jacoco.cli/$JACOCO/org.jacoco.cli-$JACOCO-nodeps.jar"
+
+      - name: Start service with coverage agent
+        id: start
+        working-directory: tainted-spring-platform
+        env:
+          COMPOSE_FILE: docker-compose.yml:docker-compose.jacoco.yml
+        run: |
+          for _ in 1 2; do
+            # shellcheck disable=SC2086
+            docker compose up -d --build --wait --wait-timeout 600 $UP_ARGS "$SERVICE" && exit 0
+            docker compose logs --tail 80
+            docker compose down -v
+          done
+          echo "::error::$SERVICE 기동 실패"; exit 1
+
+      - name: Reset coverage from startup
+        run: |
+          java -jar tainted-spring-platform/jacoco/jacococli.jar dump \
+            --address localhost --port "$JACOCO_PORT" --reset --destfile "$RUNNER_TEMP/startup.exec"
+
+      - name: Run generated API tests
+        working-directory: graph-rag
+        env:
+          GRADLE_OPTS: -Dorg.gradle.java.home=${{ env.JAVA_HOME }}
+        run: |
+          BB="$GITHUB_WORKSPACE/$SUT/graphrag-blackbox"
+          mkdir -p e2e/build/generated-tests
+          cp -R "$BB/generated-tests/io" e2e/build/generated-tests/
+          for f in "$BB/junit-platform.properties" "$BB/generated-tests/junit-platform.properties"; do
+            if [ -f "$f" ]; then cp "$f" e2e/src/test/resources/; fi
+          done
+          ./gradlew :e2e:test --rerun
+
+      - name: Collect line and branch coverage
+        if: ${{ !cancelled() && steps.start.outcome == 'success' }}
+        run: |
+          sleep 5   # Kafka 소비가 끝날 시간
+          CLI="java -jar tainted-spring-platform/jacoco/jacococli.jar"
+          mkdir -p report/classes
+          $CLI dump --address localhost --port "$JACOCO_PORT" --destfile report/api.exec
+          (cd tainted-spring-platform && docker compose cp "$SERVICE:/app/app.jar" ../report/app.jar)
+          unzip -q report/app.jar 'BOOT-INF/classes/*' -d report/classes
+          $CLI report report/api.exec --name "$SERVICE" \
+            --classfiles report/classes/BOOT-INF/classes/com \
+            --sourcefiles "$SUT/src/main/java" \
+            --html report/coverage --csv report/coverage.csv
+
+      - name: Write run summary
+        if: ${{ !cancelled() }}
+        run: |
+          python3 blackbox-tests/.github/scripts/api_summary.py \
+            --service "$SERVICE" \
+            --junit graph-rag/e2e/build/test-results/test \
+            --coverage report/coverage.csv \
+            --quarantine "$SUT/graphrag-blackbox/quarantine/io" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish test results as a check
+        if: ${{ !cancelled() }}
+        uses: mikepenz/action-junit-report@v6
+        with:
+          report_paths: graph-rag/e2e/build/test-results/test/TEST-*.xml
+          check_name: API test report
+          include_passed: true
+          require_tests: true
+          fail_on_failure: true
+
+      - name: Upload HTML reports
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: api-test-report-${{ inputs.service }}
+          path: |
+            graph-rag/e2e/build/reports/tests/test
+            graph-rag/e2e/build/test-results/test/TEST-*.xml
+            report/coverage
+            report/coverage.csv
+          retention-days: 90
