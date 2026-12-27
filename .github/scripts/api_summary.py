@@ -18,15 +18,21 @@ def count_tests(result_dir):
     return totals
 
 
-def coverage_percent(csv_path, counter):
+def coverage(csv_path, counter):
     path = pathlib.Path(csv_path)
     if not path.is_file():
-        return None
+        return None, None
     with path.open(encoding="utf-8") as stream:
         rows = list(csv.DictReader(stream))
     covered = sum(int(row[f"{counter}_COVERED"]) for row in rows)
     total = covered + sum(int(row[f"{counter}_MISSED"]) for row in rows)
-    return round(100 * covered / total, 1) if total else None
+    if not total:
+        return None, None
+    return round(100 * covered / total, 1), f"{covered}/{total}"
+
+
+def cell(percent, count):
+    return "기록 없음" if percent is None else f"{percent}% ({count})"
 
 
 def count_quarantined(source_dir):
@@ -41,14 +47,17 @@ def main():
     args = parser.parse_args()
     totals = count_tests(args.junit)
     failed = totals["failures"] + totals["errors"]
+    line, line_count = coverage(args.coverage, "LINE")
+    branch, branch_count = coverage(args.coverage, "BRANCH")
     result = dict(service=args.service, total=totals["tests"], passed=totals["tests"] - failed - totals["skipped"], failed=failed,
                   skipped=totals["skipped"], quarantined=count_quarantined(args.quarantine),
-                  line=coverage_percent(args.coverage, "LINE"), branch=coverage_percent(args.coverage, "BRANCH"))
-    shown = {key: "기록 없음" if value is None else value for key, value in result.items()}
+                  line=line, line_count=line_count, branch=branch, branch_count=branch_count)
+    shown = dict(result, line=cell(line, line_count), branch=cell(branch, branch_count))
     print(f"## API test: {args.service}\n")
     print("| 통과 | 실패 | 건너뜀 | 격리(실행 안 함) | Line coverage | Branch coverage |")
     print("|---:|---:|---:|---:|---:|---:|")
     print("| {passed}/{total} | {failed} | {skipped} | {quarantined} | {line} | {branch} |".format(**shown))
+    print("\n커버리지는 서비스 기동이 끝난 뒤 테스트가 실행한 코드만 셉니다.")
     print("API_REPORT " + json.dumps(result), file=sys.stderr)
 
 
