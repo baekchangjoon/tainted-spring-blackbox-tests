@@ -6,7 +6,12 @@ name: Publish test reports
 on:
   schedule:
     - cron: "23 * * * *"
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      new_site:
+        description: "사이트가 비어 있어도(404) 남아 있는 아티팩트로 처음부터 다시 만들기"
+        type: boolean
+        default: false
   push:
     branches: [main]
     paths: [.github/workflows/pages-reports.yml, .github/scripts/collect_reports.py]
@@ -30,6 +35,7 @@ jobs:
       contents: read
       actions: read
       pages: read
+      deployments: read
     outputs:
       deploy: ${{ steps.pages.outputs.enabled == 'true' && steps.collect.outputs.changed == 'true' && github.event_name != 'pull_request' }}
     steps:
@@ -42,9 +48,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if [ "$(gh api "repos/$GITHUB_REPOSITORY" -q .has_pages)" = true ]; then
-            echo "enabled=true" >> "$GITHUB_OUTPUT"
-            echo "url=$(gh api "repos/$GITHUB_REPOSITORY/pages" -q .html_url)" >> "$GITHUB_OUTPUT"
+          has_pages=$(gh api "repos/$GITHUB_REPOSITORY" -q .has_pages)
+          if [ "$has_pages" = true ]; then
+            # 주소를 못 읽으면 여기서 멈춘다. 빈 주소로 넘어가면 옛 리포트를 잃는다.
+            url=$(gh api "repos/$GITHUB_REPOSITORY/pages" -q .html_url)
+            deployed=$(gh api "repos/$GITHUB_REPOSITORY/deployments?environment=github-pages&per_page=1" -q length)
+            [ -n "$url" ] && [ -n "$deployed" ]
+            { echo "enabled=true"; echo "url=$url"; echo "deployed=$deployed"; } >> "$GITHUB_OUTPUT"
           else
             echo "::notice::Pages가 꺼져 있어 올리지 않습니다. Settings > Pages에서 Source를 GitHub Actions로 고르면 다음 실행부터 올라갑니다."
           fi
@@ -54,8 +64,11 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
           SITE_URL: ${{ steps.pages.outputs.url }}
+          NEW_SITE: ${{ steps.pages.outputs.deployed == '0' || inputs.new_site }}
         run: |
-          python3 .github/scripts/collect_reports.py --owner "$GITHUB_REPOSITORY_OWNER" --site-url "$SITE_URL" --out site >> "$GITHUB_OUTPUT"
+          args=(--owner "$GITHUB_REPOSITORY_OWNER" --site-url "$SITE_URL" --out site)
+          if [ "$NEW_SITE" = true ]; then args+=(--new-site); fi
+          python3 .github/scripts/collect_reports.py "${args[@]}" >> "$GITHUB_OUTPUT"
           if [ -d site ]; then du -sh site; find site -type f | wc -l; fi
 
       - name: Upload the site

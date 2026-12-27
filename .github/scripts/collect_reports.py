@@ -10,6 +10,7 @@ import collections
 import concurrent.futures
 import hashlib
 import html
+import http.client
 import io
 import json
 import os
@@ -80,7 +81,7 @@ def fetch(url, token=None, attempts=3):
         except urllib.error.HTTPError as error:
             if (error.code < 500 and error.code != 429) or attempt == attempts:
                 raise
-        except (urllib.error.URLError, TimeoutError):
+        except (OSError, http.client.HTTPException):
             if attempt == attempts:
                 raise
         time.sleep(3 * attempt)
@@ -90,14 +91,19 @@ def report_path(entry):
     return f"{entry['repo']}/{entry['kind']}/{entry['run']}.html"
 
 
-def published_reports(site_url):
-    """지금 사이트에 있는 리포트 목록. 사이트가 아직 없을 때(404)만 빈 목록이다."""
+def site_file(site_url, path):
+    # 배포 직후에는 CDN에 옛 파일이 남아 있을 수 있어 주소 뒤에 시각을 붙인다.
+    return fetch(f"{site_url}/{urllib.parse.quote(path)}?t={int(time.time())}")
+
+
+def published_reports(site_url, may_be_new):
+    """지금 사이트에 있는 리포트 목록. 아직 한 번도 올리지 않은 사이트의 404만 빈 목록으로 본다."""
     if not site_url:
         return []
     try:
-        entries = json.loads(fetch(f"{site_url}/reports.json"))
+        entries = json.loads(site_file(site_url, "reports.json"))
     except urllib.error.HTTPError as error:
-        if error.code == 404:
+        if error.code == 404 and may_be_new:
             return []
         raise
     return [entry for entry in entries if entry["repo"] in SOURCES and entry["kind"] in KIND_NAMES]
@@ -105,11 +111,17 @@ def published_reports(site_url):
 
 def available_reports(owner, repo, token):
     """main에서 돈 실행의 아티팩트를 실행과 종류별로 묶는다. 포크에서 온 실행은 브랜치 이름이 main이어도 뺀다."""
-    listing = json.loads(fetch(f"{API}/repos/{owner}/{repo}/actions/artifacts?per_page=100", token))
+    try:
+        listing = json.loads(fetch(f"{API}/repos/{owner}/{repo}/actions/artifacts?per_page=100", token))
+    except urllib.error.HTTPError as error:
+        if error.code != 404:
+            raise
+        print(f"::warning::{repo} 저장소를 볼 수 없어 건너뜁니다", file=sys.stderr)
+        return []
     groups = {}
     for artifact in listing["artifacts"]:
         run = artifact["workflow_run"]
-        if artifact["expired"] or run["head_branch"] != "main" or run["head_repository_id"] != run["repository_id"]:
+        if artifact["expired"] or not run or run["head_branch"] != "main" or run["head_repository_id"] != run["repository_id"]:
             continue
         for kind, name_pattern, file_pattern in SOURCES[repo]:
             if not re.fullmatch(name_pattern, artifact["name"]):
@@ -140,11 +152,22 @@ def is_finished(owner, entry, token):
     return run["status"] == "completed"
 
 
+def status(case):
+    """합칠 때 우선하는 순서: 실패, 통과, 건너뜀."""
+    if case.find("failure") is not None or case.find("error") is not None:
+        return 2
+    return 0 if case.find("skipped") is not None else 1
+
+
 def write_results(parts, target):
-    """JUnit XML을 한 폴더로 모은다. 표준 출력은 빼고, 이름이 같은 테스트는 번호를 붙여 하나로 합쳐지지 않게 한다."""
-    seen = collections.Counter()
-    count = 0
+    """테스트 결과를 한 폴더로 모은다. 표준 출력은 뺀다.
+
+    - 한 아티팩트 안에서 이름이 같은 테스트는 번호를 붙여 따로 센다.
+    - 여러 환경(JDK, Python 버전 등)에서 돈 같은 테스트는 한 번만 센다. 하나라도 실패하면 실패로 남기고 어느 환경인지 적는다.
+    """
+    roots, trx_files, kept = [], [], {}
     for label, body, file_pattern in parts:
+        seen = collections.Counter()
         with zipfile.ZipFile(io.BytesIO(body)) as archive:
             for info in sorted(archive.infolist(), key=lambda item: item.filename):
                 name = pathlib.PurePosixPath(info.filename).name
@@ -152,29 +175,40 @@ def write_results(parts, target):
                     continue
                 if info.file_size > MAX_BYTES:
                     raise ValueError(f"{label}/{info.filename}: 50MB보다 큽니다")
-                content = archive.read(info)
                 if name.endswith(".trx"):
-                    (target / f"{count:05}.trx").write_bytes(content)
-                    count += 1
+                    trx_files.append(archive.read(info))
                     continue
-                root = ElementTree.fromstring(content)
+                root = ElementTree.fromstring(archive.read(info))
                 if root.tag not in ("testsuite", "testsuites"):
                     continue
-                for suite in root.iter("testsuite"):
+                roots.append(root)
+                for suite in list(root.iter("testsuite")):
                     for tag in ("system-out", "system-err", "properties"):
                         for child in suite.findall(tag):
                             suite.remove(child)
-                for case in root.iter("testcase"):
-                    for tag in ("system-out", "system-err"):
-                        for child in case.findall(tag):
-                            case.remove(child)
-                    key = case.get("classname"), case.get("name")
-                    seen[key] += 1
-                    if seen[key] > 1:
-                        case.set("name", f"{case.get('name')} ({seen[key]})")
-                ElementTree.ElementTree(root).write(target / f"TEST-{count:05}.xml", encoding="utf-8", xml_declaration=True)
-                count += 1
-    return count
+                    for case in suite.findall("testcase"):
+                        for tag in ("system-out", "system-err"):
+                            for child in case.findall(tag):
+                                case.remove(child)
+                        key = case.get("classname"), case.get("name")
+                        seen[key] += 1
+                        key = (*key, seen[key])
+                        if key[2] > 1:
+                            case.set("name", f"{key[1]} ({key[2]})")
+                        if key in kept:
+                            other_suite, other = kept[key]
+                            if status(case) <= status(other):
+                                suite.remove(case)
+                                continue
+                            other_suite.remove(other)
+                            if status(case) == 2:
+                                case.set("name", f"{case.get('name')} [{label}]")
+                        kept[key] = suite, case
+    for number, root in enumerate(roots):
+        ElementTree.ElementTree(root).write(target / f"TEST-{number:05}.xml", encoding="utf-8", xml_declaration=True)
+    for number, content in enumerate(trx_files):
+        (target / f"{number:05}.trx").write_bytes(content)
+    return len(kept) + len(trx_files)
 
 
 def generate(owner, entry, bodies):
@@ -228,6 +262,8 @@ def build(owner, entry, token):
     if not page.lstrip()[:15].lower().startswith("<!doctype html"):
         raise ValueError(f"{report_path(entry)}: HTML 리포트가 아닙니다")
     page, asset, script = split_script(page)
+    if len(page.encode("utf-8")) > MAX_BYTES:
+        raise ValueError(f"{report_path(entry)}: 50MB보다 큽니다")
     manifest = {key: entry[key] for key in ("repo", "kind", "run", "commit", "created")}
     return dict(manifest, asset=asset, **read_counts(page)), page, script
 
@@ -236,7 +272,7 @@ def try_build(owner, entry, token):
     """리포트 하나가 잘못돼도 나머지는 올린다."""
     try:
         return build(owner, entry, token)
-    except (ValueError, KeyError, AttributeError, OSError, ElementTree.ParseError, zipfile.BadZipFile, subprocess.CalledProcessError) as error:
+    except Exception as error:  # 어떤 결과 파일이 와도 나머지 저장소는 막지 않는다
         print(f"::warning::{report_path(entry)} 리포트를 만들지 못했습니다: {type(error).__name__} {error}", file=sys.stderr)
         return None
 
@@ -276,6 +312,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--owner", required=True)
     parser.add_argument("--site-url", default="", help="지금 떠 있는 사이트. 비우면 아티팩트만 모은다")
+    parser.add_argument("--new-site", action="store_true", help="사이트가 404여도 처음부터 새로 만든다")
     parser.add_argument("--out", required=True)
     parser.add_argument("--keep", type=int, default=10)
     args = parser.parse_args()
@@ -283,7 +320,7 @@ def main():
     site_url = args.site_url.rstrip("/")
     out = pathlib.Path(args.out)
 
-    published = published_reports(site_url)
+    published = published_reports(site_url, args.new_site)
     with concurrent.futures.ThreadPoolExecutor(4) as pool:
         available = [entry for found in pool.map(lambda repo: available_reports(args.owner, repo, token), SOURCES) for entry in found]
         chosen = choose(published, available, args.keep)
@@ -303,7 +340,7 @@ def main():
             kept = [entry for entry in entries if report_path(entry) not in rebuilt]
             carried = {report_path(entry) for entry in kept} | {f"assets/{entry['asset']}" for entry in kept if entry["asset"]}
             carried = sorted(path for path in carried if not (out / path).exists())
-            for path, body in zip(carried, pool.map(lambda path: fetch(f"{site_url}/{urllib.parse.quote(path)}"), carried)):
+            for path, body in zip(carried, pool.map(lambda path: site_file(site_url, path), carried)):
                 write(out / path, body)
             for path in rebuilt - {report_path(entry) for entry in entries}:
                 (out / path).unlink()
